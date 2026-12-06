@@ -1,0 +1,229 @@
+#!/system/bin/sh
+# ============================================================
+#  tianshu-mods —— 模块管理器（APatch 模块 + LSPosed 模块）
+#  用法: tianshu-mods <scan|list|enable|disable|remove|undo|install|
+#                       action|info|lsp-on|lsp-off|lsp-scope|
+#                       lsp-add|lsp-del|lsp-scope-set|lsp-backup|apps>
+# ============================================================
+MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
+[ -z "$MODDIR" ] && MODDIR=${0%/*}
+case "$MODDIR" in */bin) MODDIR=${MODDIR%/bin} ;; esac
+DATA=${TIANSHU_DATA:-/data/adb/tianshu}
+MODS=/data/adb/modules
+APD=/data/adb/ap/bin/apd
+DB=/data/adb/lspd/config/modules_config.db
+DBTOOL="$MODDIR/bin/tianshu-db"
+OUT="$MODDIR/webroot/mods.json"
+UID_=${USER_ID:-0}
+
+jesc() { printf '%s' "${1:-}" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\r\n\t'; }
+
+# ---------- APatch 模块扫描 ----------
+scan_magisk() {
+  N=0; ITEMS=""
+  for d in "$MODS"/*; do
+    [ -d "$d" ] || continue
+    [ -f "$d/module.prop" ] || continue
+    id=${d##*/}
+    name=$id; ver=""; vc=""; au=""; desc=""
+    while IFS= read -r line; do
+      case "$line" in
+        name=*)        name=${line#name=} ;;
+        version=*)     ver=${line#version=} ;;
+        versionCode=*) vc=${line#versionCode=} ;;
+        author=*)      au=${line#author=} ;;
+        description=*) desc=${line#description=} ;;
+      esac
+    done < "$d/module.prop"
+    st="enabled"
+    [ -f "$d/disable" ] && st="disabled"
+    [ -f "$d/remove" ]  && st="remove"
+    [ -f "$d/update" ]  && st="update"
+    web=false; [ -f "$d/webroot/index.html" ] && web=true
+    act=false; [ -f "$d/action.sh" ] && act=true
+    sz=$(du -sk "$d" 2>/dev/null | awk '{print $1*1024}')
+    mt=$(stat -c %Y "$d" 2>/dev/null)
+    [ -n "$ITEMS" ] && ITEMS="$ITEMS,"
+    ITEMS="$ITEMS{\"id\":\"$(jesc "$id")\",\"name\":\"$(jesc "$name")\",\"version\":\"$(jesc "$ver")\",\"versionCode\":\"$(jesc "$vc")\",\"author\":\"$(jesc "$au")\",\"desc\":\"$(jesc "$desc")\",\"state\":\"$st\",\"web\":$web,\"action\":$act,\"size\":${sz:-0},\"mtime\":${mt:-0}}"
+    N=$((N+1))
+  done
+  printf '{"count":%d,"items":[%s]}' "$N" "$ITEMS"
+}
+
+# ---------- LSPosed 模块扫描 ----------
+scan_lsp() {
+  if [ ! -f "$DB" ] || [ ! -x "$DBTOOL" ]; then
+    printf '{"available":false,"count":0,"items":[]}'
+    return
+  fi
+  RAW=$("$DBTOOL" "$DB" "SELECT m.module_pkg_name AS pkg,
+      COALESCE(s.enabled,0) AS enabled,
+      (SELECT COUNT(*) FROM scope sc WHERE sc.module_pkg_name=m.module_pkg_name AND sc.user_id=$UID_) AS scopes
+    FROM modules m
+    LEFT JOIN modules_state s ON s.module_pkg_name=m.module_pkg_name AND s.user_id=$UID_
+    ORDER BY m.module_pkg_name" 2>/dev/null)
+  case "$RAW" in
+    \[*\]) ;;
+    *) RAW='[]' ;;
+  esac
+  # 解析 db 工具输出的 JSON 数组，重排成前端结构
+  PARSED=$(printf '%s' "$RAW" | awk '
+    { s=$0 }
+    END {
+      n=split(s, recs, "\\},\\{")
+      out=""; cnt=0
+      for (i=1;i<=n;i++) {
+        r=recs[i]
+        pkg=""; en="0"; sc="0"
+        if (match(r, /"pkg":"[^"]*"/))   { pkg=substr(r,RSTART+7,RLENGTH-8) }
+        if (match(r, /"enabled":[0-9]+/)){ en=substr(r,RSTART+10,RLENGTH-10) }
+        if (match(r, /"scopes":[0-9]+/)) { sc=substr(r,RSTART+9,RLENGTH-9) }
+        if (pkg=="") continue
+        out=out (out==""?"":",") "{\"pkg\":\"" pkg "\",\"enabled\":" (en+0) ",\"scopes\":" (sc+0) "}"
+        cnt++
+      }
+      printf "{\"available\":true,\"count\":%d,\"items\":[%s]}", cnt, out
+    }')
+  printf '%s' "$PARSED"
+}
+
+
+# ---------- 已安装应用列表 ----------
+scan_apps() {
+  RAW=$(pm list packages 2>/dev/null | sed 's/^package://' | grep -E '^[A-Za-z0-9._]+$' | sort -u)
+  if [ -z "$RAW" ]; then
+    RAW=$(for d in /data/app/*/*/; do
+            [ -f "$d/base.apk" ] || continue
+            b=$(basename "$d"); echo "${b%-*}"
+          done | grep -E '^[A-Za-z0-9._]+$' | sort -u)
+  fi
+  CNT=$(printf '%s\n' "$RAW" | grep -c . )
+  ITEMS=$(printf '%s\n' "$RAW" | awk 'NF{ printf "%s\"%s\"", (NR>1?",":""), $0 }')
+  printf '{"count":%s,"items":[%s]}' "${CNT:-0}" "$ITEMS"
+}
+
+# ---------- 全量扫描并落盘 ----------
+do_scan() {
+  M=$(scan_magisk)
+  L=$(scan_lsp)
+  TS=$(date +%s)
+  BOOT=$(awk '{printf "%d",$1}' /proc/uptime 2>/dev/null)
+  JSON="{\"ts\":$TS,\"boot\":${BOOT:-0},\"uid\":$UID_,\"magisk\":$M,\"lsposed\":$L}"
+  [ -d "$MODDIR/webroot" ] && printf '%s' "$JSON" > "$OUT.tmp" && mv -f "$OUT.tmp" "$OUT" && chmod 644 "$OUT" 2>/dev/null
+  printf '%s\n' "$JSON"
+}
+
+# ---------- 参数校验 ----------
+safe_id() {
+  case "$1" in
+    ''|*[!A-Za-z0-9._-]*) return 1 ;;
+  esac
+  return 0
+}
+safe_pkg() {
+  case "$1" in
+    ''|*[!A-Za-z0-9._]*) return 1 ;;
+  esac
+  return 0
+}
+
+apd_call() {
+  if [ -x "$APD" ]; then
+    "$APD" "$@" 2>&1
+  else
+    echo '{"error":"apd not found"}'
+  fi
+}
+
+db_call() { "$DBTOOL" "$DB" "$@" 2>&1; }
+
+# ---------- 主入口 ----------
+CMD=$1; shift
+case "$CMD" in
+  scan)  do_scan ;;
+  list)  do_scan ;;
+  magisk) scan_magisk; echo ;;
+  lsp)   scan_lsp; echo ;;
+  apps)  scan_apps; echo ;;
+
+  enable|disable|remove|undo|install|action)
+    id=$1; shift
+    case "$CMD" in
+      install) zip=$1; [ -f "$zip" ] || { echo '{"ok":false,"msg":"file not found"}'; exit 1; }
+               apd_call module install "$zip" ;;
+      *)       safe_id "$id" || { echo '{"ok":false,"msg":"bad id"}'; exit 1; }
+               case "$CMD" in
+                 enable)  apd_call module enable "$id" ;;
+                 disable) apd_call module disable "$id" ;;
+                 remove)  apd_call module uninstall "$id" ;;
+                 undo)    apd_call module undo-uninstall "$id" ;;
+                 action)  apd_call module action "$id" ;;
+               esac ;;
+    esac
+    ;;
+
+  info)
+    id=$1; safe_id "$id" || exit 1
+    [ -f "$MODS/$id/module.prop" ] && cat "$MODS/$id/module.prop" || echo "not found"
+    ;;
+
+  lsp-on|lsp-off)
+    pkg=$1; safe_pkg "$pkg" || { echo '{"ok":false,"msg":"bad pkg"}'; exit 1; }
+    [ -f "$DB" ] || { echo '{"ok":false,"msg":"lsposed db missing"}'; exit 1; }
+    [ -f "$DB.tianshu.bak" ] || cp "$DB" "$DB.tianshu.bak" 2>/dev/null
+    if [ "$CMD" = "lsp-on" ]; then en=1; else en=0; fi
+    db_call "INSERT INTO modules_state(module_pkg_name,user_id,enabled,scope_request_blocked)
+             VALUES('$pkg',$UID_,$en,0)
+             ON CONFLICT(module_pkg_name,user_id) DO UPDATE SET enabled=$en"
+    ;;
+
+  lsp-scope)
+    pkg=$1; safe_pkg "$pkg" || exit 1
+    db_call "SELECT app_pkg_name FROM scope WHERE module_pkg_name='$pkg' AND user_id=$UID_ ORDER BY app_pkg_name"
+    ;;
+
+  lsp-add|lsp-del)
+    pkg=$1; app=$2
+    safe_pkg "$pkg" || { echo '{"ok":false,"msg":"bad pkg"}'; exit 1; }
+    safe_pkg "$app" || { echo '{"ok":false,"msg":"bad app"}'; exit 1; }
+    [ -f "$DB" ] || { echo '{"ok":false,"msg":"lsposed db missing"}'; exit 1; }
+    [ -f "$DB.tianshu.bak" ] || cp "$DB" "$DB.tianshu.bak" 2>/dev/null
+    if [ "$CMD" = "lsp-add" ]; then
+      db_call "INSERT OR IGNORE INTO scope(module_pkg_name,app_pkg_name,user_id) VALUES('$pkg','$app',$UID_)"
+    else
+      db_call "DELETE FROM scope WHERE module_pkg_name='$pkg' AND app_pkg_name='$app' AND user_id=$UID_"
+    fi
+    ;;
+
+
+  lsp-scope-set)
+    pkg=$1; list=$2
+    safe_pkg "$pkg" || { echo '{"ok":false,"msg":"bad pkg"}'; exit 1; }
+    [ -f "$DB" ] || { echo '{"ok":false,"msg":"lsposed db missing"}'; exit 1; }
+    [ -f "$DB.tianshu.bak" ] || cp "$DB" "$DB.tianshu.bak" 2>/dev/null
+    SQL="DELETE FROM scope WHERE module_pkg_name='$pkg' AND user_id=$UID_;"
+    N=0
+    OLDIFS=$IFS; IFS=','
+    for a in $list; do
+      IFS=$OLDIFS
+      case "$a" in
+        ''|*[!A-Za-z0-9._]*) continue ;;
+      esac
+      SQL="$SQL INSERT OR IGNORE INTO scope(module_pkg_name,app_pkg_name,user_id) VALUES('$pkg','$a',$UID_);"
+      N=$((N+1))
+      IFS=','
+    done
+    IFS=$OLDIFS
+    db_call "$SQL"
+    ;;
+
+  lsp-backup)
+    [ -f "$DB" ] || { echo '{"ok":false,"msg":"lsposed db missing"}'; exit 1; }
+    BK="$DATA/lspd-backup-$(date +%Y%m%d-%H%M%S).db"
+    cp "$DB" "$BK" && echo "{\"ok\":true,\"path\":\"$BK\"}"
+    ;;
+
+  *)
+    echo "用法: tianshu-mods <scan|list|magisk|lsp|enable|disable|remove|undo|install|action|info|lsp-on|lsp-off|lsp-scope|lsp-add|lsp-del|lsp-scope-set|lsp-backup|apps>"
+    ;;
+esac

@@ -1,0 +1,6 @@
+id=tianshu
+name=天枢
+version=v1.9.2
+versionCode=192
+author=siyan
+description=系统状态监管与运行态调优：CPU/温度/内存/电池/网络/进程全维采集，阈值告警留痕，内置实时面板与控制台。

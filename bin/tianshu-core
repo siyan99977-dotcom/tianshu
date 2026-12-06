@@ -1,0 +1,336 @@
+#!/system/bin/sh
+# ============================================================
+#  天枢 core sampler —— 单次采样，写 state.json / events.log
+#  by siyan
+# ============================================================
+MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
+[ -z "$MODDIR" ] && MODDIR=${0%/*}
+case "$MODDIR" in */bin) MODDIR=${MODDIR%/bin} ;; esac
+DATA=${TIANSHU_DATA:-/data/adb/tianshu}
+SHOW=${TIANSHU_STDOUT:-0}
+
+mkdir -p "$DATA"
+CFG="$DATA/config.conf"
+[ -f "$CFG" ] || cp "$MODDIR/bin/default.conf" "$CFG" 2>/dev/null
+
+# ---------- 读配置 ----------
+INTERVAL=5; CPU_TEMP_WARN=65; CPU_TEMP_CRIT=78; BATT_TEMP_WARN=43
+MEM_PCT_WARN=90; BATT_LOW=15; PROC_CPU_WARN=50; HIST_LEN=60; CSV=1; CSV_MAX=8640; NOTIFY=0
+if [ -f "$CFG" ]; then
+  while IFS='=' read -r k v; do
+    case "$k" in
+      ''|\#*) continue ;;
+      INTERVAL) INTERVAL=$v ;; CPU_TEMP_WARN) CPU_TEMP_WARN=$v ;;
+      CPU_TEMP_CRIT) CPU_TEMP_CRIT=$v ;; BATT_TEMP_WARN) BATT_TEMP_WARN=$v ;;
+      MEM_PCT_WARN) MEM_PCT_WARN=$v ;; BATT_LOW) BATT_LOW=$v ;;
+      PROC_CPU_WARN) PROC_CPU_WARN=$v ;; HIST_LEN) HIST_LEN=$v ;;
+      CSV) CSV=$v ;; CSV_MAX) CSV_MAX=$v ;; NOTIFY) NOTIFY=$v ;;
+    esac
+  done < "$CFG"
+fi
+[ "$HIST_LEN" -lt 10 ] 2>/dev/null && HIST_LEN=60
+
+TS=$(date +%s)
+STAMP=$(date '+%Y-%m-%d %H:%M:%S')
+
+# ---------- 设备信息 ----------
+HOST=$(getprop ro.product.marketname 2>/dev/null)
+[ -z "$HOST" ] && HOST=$(getprop ro.product.model)
+[ -z "$HOST" ] && HOST=Android
+ANDROID=$(getprop ro.build.version.release)
+KERNEL=$(uname -r | cut -c1-28)
+SOC=$(getprop ro.soc.model 2>/dev/null)
+[ -z "$SOC" ] && SOC=$(getprop ro.board.platform)
+BOOT=$(awk '{printf "%d", $1}' /proc/uptime 2>/dev/null)
+[ -z "$BOOT" ] && BOOT=0
+NCORES=0
+for c in /sys/devices/system/cpu/cpu[0-9]*; do
+  [ -d "$c/cpufreq" ] && NCORES=$((NCORES+1))
+done
+[ "$NCORES" -eq 0 ] && NCORES=8
+
+# ---------- CPU 频率 / 调频器 ----------
+FREQ_JSON=""; FREQ_PCT_SUM=0; IDX=0
+for c in /sys/devices/system/cpu/cpu[0-9]*; do
+  [ -f "$c/cpufreq/scaling_cur_freq" ] || continue
+  cur=0; mx=0; gov=""
+  read -r cur < "$c/cpufreq/scaling_cur_freq" 2>/dev/null
+  read -r mx  < "$c/cpufreq/cpuinfo_max_freq" 2>/dev/null
+  read -r gov < "$c/cpufreq/scaling_governor" 2>/dev/null
+  cur=${cur:-0}; mx=${mx:-1}
+  cm=$((cur/1000)); mm=$((mx/1000))
+  pct=$(( cm*100/mm ))
+  FREQ_PCT_SUM=$((FREQ_PCT_SUM+pct))
+  [ -n "$FREQ_JSON" ] && FREQ_JSON="$FREQ_JSON,"
+  FREQ_JSON="$FREQ_JSON{\"id\":$IDX,\"cur\":$cm,\"max\":$mm,\"pct\":$pct}"
+  [ $IDX -eq 0 ] && GOVERNOR="$gov"
+  IDX=$((IDX+1))
+done
+[ -z "$FREQ_JSON" ] && FREQ_JSON='{"id":0,"cur":0,"max":1,"pct":0}'
+FREQ_AVG=0
+[ "$IDX" -gt 0 ] && FREQ_AVG=$((FREQ_PCT_SUM/IDX))
+
+# ---------- CPU 使用率（0.6s 窗口） ----------
+read -r _ u1 n1 s1 i1 w1 q1 sq1 st1 _ < /proc/stat
+T1=$((u1+n1+s1+i1+w1+q1+sq1+st1)); I1=$((i1+w1))
+sleep 0.6
+read -r _ u2 n2 s2 i2 w2 q2 sq2 st2 _ < /proc/stat
+T2=$((u2+n2+s2+i2+w2+q2+sq2+st2)); I2=$((i2+w2))
+DT_T=$((T2-T1)); [ "$DT_T" -le 0 ] && DT_T=1
+CPU_USE=$(( (DT_T - (I2-I1)) * 100 / DT_T ))
+read -r L1 L5 L15 _ < /proc/loadavg
+PROCS=$(ls -d /proc/[0-9]* 2>/dev/null | wc -l | tr -d ' ')
+# 内核 ticks/sec 估算：/proc/stat 累计时间 ÷ (核数 × uptime)
+HZ=$(awk -v t="$T2" -v n="$NCORES" -v u="$BOOT" 'BEGIN{ if(n>0 && u>0){ h=t/(n*u); printf "%d", (h+0.5) } else printf "100" }')
+case "$HZ" in ''|*[!0-9]*) HZ=100 ;; esac
+[ "$HZ" -lt 1 ] && HZ=100
+
+# ---------- 温度阵列 ----------
+CS=0; CMAX=0; GS=0; GC=0; BATT_RAW=0
+for z in /sys/class/thermal/thermal_zone*; do
+  [ -f "$z/type" ] || continue
+  read -r t < "$z/type" 2>/dev/null
+  read -r v < "$z/temp" 2>/dev/null
+  case "$v" in ''|*[!0-9-]*) continue ;; esac
+  # 部分机型为毫度
+  [ "${#v}" -ge 5 ] && v=$((v/1000)) || v=$((v/100))
+  case "$t" in
+    cpuss-*) CS=$((CS+v)); [ "$v" -gt "$CMAX" ] && CMAX=$v ;;
+    gpuss-*) GS=$((GS+v)); GC=$((GC+1)) ;;
+    ddr) DDR_T=$v ;;
+    skin-*) SKIN_T=$v ;;
+    battery) BATT_RAW=$v ;;
+  esac
+done
+# cpuss 集群温度取均值
+CSUM=0; CCNT=0
+for z in /sys/class/thermal/thermal_zone*; do
+  [ -f "$z/type" ] || continue
+  read -r t < "$z/type" 2>/dev/null
+  case "$t" in cpuss-*) read -r v < "$z/temp" 2>/dev/null; CSUM=$((CSUM+v/1000)); CCNT=$((CCNT+1)) ;; esac
+done
+[ "$CCNT" -gt 0 ] && CPU_T=$((CSUM/CCNT)) || CPU_T=$CMAX
+[ -z "$DDR_T" ] && DDR_T=0
+[ -z "$SKIN_T" ] && SKIN_T=0
+GPU_T=0
+[ "$GC" -gt 0 ] && GPU_T=$((GS/GC))
+# 小于等于 0 的视为无效
+[ "$CPU_T" -le 0 ] 2>/dev/null && CPU_T=$CMAX
+
+# ---------- 内存 / ZRAM ----------
+MT=0; MA=0; MF=0
+while read -r k v _ ; do
+  case "$k" in
+    MemTotal:) MT=$v ;;
+    MemAvailable:) MA=$v ;;
+    MemFree:) MF=$v ;;
+  esac
+done < /proc/meminfo
+MEM_USED=$((MT-MA))
+[ "$MT" -le 0 ] && MT=1
+MEM_PCT=$(( MEM_USED*100/MT ))
+ZT=0; ZU=0
+while read -r dev typ size used prio; do
+  case "$dev" in
+    /dev/block/zram*) ZT=$size; ZU=$used ;;
+  esac
+done < /proc/swaps
+SWAP_PCT=0
+[ "$ZT" -gt 0 ] 2>/dev/null && SWAP_PCT=$(( ZU*100/ZT ))
+
+# ---------- 电池 ----------
+read -r CAP   < /sys/class/power_supply/battery/capacity 2>/dev/null
+read -r BSTAT < /sys/class/power_supply/battery/status 2>/dev/null
+read -r BTEMP < /sys/class/power_supply/battery/temp 2>/dev/null
+read -r BVOLT < /sys/class/power_supply/battery/voltage_now 2>/dev/null
+read -r BCUR  < /sys/class/power_supply/battery/current_now 2>/dev/null
+read -r BHEAL < /sys/class/power_supply/battery/health 2>/dev/null
+read -r BCYC  < /sys/class/power_supply/battery/cycle_count 2>/dev/null
+CAP=${CAP:-0}; BSTAT=${BSTAT:-Unknown}; BHEAL=${BHEAL:-Unknown}; BCYC=${BCYC:-0}
+BTEMP=${BTEMP:-0}; BVOLT=${BVOLT:-0}; BCUR=${BCUR:-0}
+BT=${BTEMP%?}; [ "${#BTEMP}" -le 2 ] && BT=$BTEMP
+V_V=$(( BVOLT/1000 ))                       # mV
+A_MA=$(( BCUR/1000 ))                       # mA（可能为负）
+A_ABS=${A_MA#-}
+WATT_X10=$(( A_ABS * V_V / 100000 ))        # 0.1W
+DIR="idle"
+case "$BSTAT" in Charging|Full) DIR="in" ;; Discharging) DIR="out" ;; *) DIR="$BSTAT" ;; esac
+
+# ---------- 网络（用 awk 累加，避开 32 位回绕） ----------
+NET_RAW=""
+for i in wlan0 wlan1 rmnet_data0 rmnet_data1 rmnet_data2 rmnet_data3 rmnet_data4 rmnet_data5; do
+  [ -d "/sys/class/net/$i" ] || continue
+  [ -r "/sys/class/net/$i/statistics/rx_bytes" ] || continue
+  { read -r r < "/sys/class/net/$i/statistics/rx_bytes"; } 2>/dev/null || continue
+  { read -r t < "/sys/class/net/$i/statistics/tx_bytes"; } 2>/dev/null || continue
+  NET_RAW="$NET_RAW$i ${r:-0} ${t:-0}
+"
+done
+LAST_TS=0; LAST_RX=0; LAST_TX=0
+[ -f "$DATA/.snap" ] && . "$DATA/.snap" 2>/dev/null
+DT=$((TS-LAST_TS)); [ "$DT" -le 0 ] && DT=$INTERVAL
+NET_OUT=$(printf '%s' "$NET_RAW" | awk -v lrx="$LAST_RX" -v ltx="$LAST_TX" -v dt="$DT" '
+  NF>=3 { if ($2+0 > 0) { rx+=$2; tx+=$3; if (ifc=="") ifc=$1 } }
+  END {
+    rr=(rx-lrx)/dt; tt=(tx-ltx)/dt
+    if (rr<0) rr=0; if (tt<0) tt=0
+    printf "%.0f %.0f %.0f %.0f %s\n", rx, tx, rr, tt, (ifc==""?"none":ifc)
+  }')
+RX_BYTE=$(printf '%s' "$NET_OUT" | cut -d' ' -f1)
+TX_BYTE=$(printf '%s' "$NET_OUT" | cut -d' ' -f2)
+RX_RATE=$(printf '%s' "$NET_OUT" | cut -d' ' -f3)
+TX_RATE=$(printf '%s' "$NET_OUT" | cut -d' ' -f4)
+IF_MAIN=$(printf '%s' "$NET_OUT" | cut -d' ' -f5)
+printf 'LAST_TS=%s\nLAST_RX=%s\nLAST_TX=%s\n' "$TS" "$RX_BYTE" "$TX_BYTE" > "$DATA/.snap"
+
+# ---------- 存储 ----------
+DU=0; DTOT=0
+for m in /data; do
+  set -- $(df -k "$m" 2>/dev/null | tail -1)
+  [ -n "$2" ] && { DTOT=$2; DU=$3; }
+done
+DPCT=$(awk -v u="$DU" -v t="$DTOT" 'BEGIN{ if(t>0) printf "%d", u*100/t; else printf "0" }')
+
+# ---------- 进程占用 Top5（与上次快照差分） ----------
+TOP_TOTAL=$(( DT * HZ * NCORES ))
+[ "$TOP_TOTAL" -le 0 ] && TOP_TOTAL=1
+: > "$DATA/.procs.new"
+for p in /proc/[0-9]*; do
+  [ -f "$p/stat" ] || continue
+  { read -r line < "$p/stat"; } 2>/dev/null || continue
+  echo "$line" >> "$DATA/.procs.new" 2>/dev/null
+done
+TOP_RAW=$(awk -v prev="$DATA/.procs" -v total="$TOP_TOTAL" '
+BEGIN{ while ((getline l < prev) > 0) { i=index(l,"("); j=index(l,")");
+  if(i==0||j==0) continue; o=substr(l,1,index(l," ")-1)+0; c=substr(l,i+1,j-i-1);
+  split(substr(l,j+2),a," "); PT[o]=a[12]+a[13]; PN[o]=c } }
+{
+  i=index($0,"("); j=index($0,")"); if(i==0||j==0) next
+  pid=$1+0; name=substr($0,i+1,j-i-1)
+  split(substr($0,j+2),a," ")
+  if (length(a) < 13) next
+  tick=a[12]+a[13]
+  if (name ~ /^(kworker|kswapd|irq\/|rcu_|rcuc|jbd2|f2fs_|cfinteractive|migration|watchdog|ksoftirqd|kcompactd|kthreadd|init$|ueventd|logd|hwservicemanager)/) next
+  if (name ~ /^\[.*\]$/) next
+  old=(pid in PT)?PT[pid]:tick
+  d=tick-old; if (d<=0) next
+  pct = (total>0) ? d*100/total : 0
+  if (pct > 950) next
+  N++; NP[N]=pct; NN[N]=name; NI[N]=pid
+}
+END{
+  for(x=1;x<=N;x++) for(y=x+1;y<=N;y++) if(NP[y]>NP[x]){t=NP[x];NP[x]=NP[y];NP[y]=t;t=NN[x];NN[x]=NN[y];NN[y]=t;t=NI[x];NI[x]=NI[y];NI[y]=t}
+  lim=(N<8)?N:8
+  for(x=1;x<=lim;x++){ if(NP[x]<0.5) break; printf "%d %.1f %s\n", NI[x], NP[x], NN[x] }
+}' "$DATA/.procs.new")
+
+TOP_JSON=""
+while read -r tp tpct tname; do
+  [ -z "$tp" ] && continue
+  [ -d "/proc/$tp" ] || continue
+  full=$(tr '\000' '\n' < "/proc/$tp/cmdline" 2>/dev/null | head -1)
+  full=${full##*/}
+  full=$(printf '%s' "$full" | sed 's/[^A-Za-z0-9._:@\-]//g' | cut -c1-22)
+  [ -z "$full" ] && full="$tname"
+  [ -n "$TOP_JSON" ] && TOP_JSON="$TOP_JSON,"
+  TOP_JSON="$TOP_JSON{\"pid\":$tp,\"name\":\"$full\",\"cpu\":$tpct}"
+done <<TOPEOF
+$TOP_RAW
+TOPEOF
+[ -z "$TOP_JSON" ] && TOP_JSON=""
+mv -f "$DATA/.procs.new" "$DATA/.procs" 2>/dev/null
+
+# ---------- 告警判定 ----------
+ALERTS=""
+add_alert() {
+  lvl=$1; msg=$2
+  key=$(echo "$msg" | tr -d ' ')
+  now=$(date +%s)
+  last=0
+  [ -f "$DATA/.alertstate" ] && last=$(grep -F "$key=" "$DATA/.alertstate" 2>/dev/null | tail -1 | cut -d= -f2)
+  last=${last:-0}
+  [ $((now-last)) -lt 120 ] && return
+  grep -vF "$key=" "$DATA/.alertstate" > "$DATA/.alertstate.tmp" 2>/dev/null
+  echo "$key=$now" >> "$DATA/.alertstate.tmp"
+  mv -f "$DATA/.alertstate.tmp" "$DATA/.alertstate" 2>/dev/null
+  echo "$STAMP [$lvl] $msg" >> "$DATA/events.log"
+  [ -n "$ALERTS" ] && ALERTS="$ALERTS,"
+  ALERTS="$ALERTS{\"lvl\":\"$lvl\",\"msg\":\"$msg\",\"t\":$now}"
+  if [ "$NOTIFY" = "1" ] && [ "$lvl" = "CRIT" ]; then
+    cmd notification post -S bigtext -t "天枢 警报" tianshu "$msg" >/dev/null 2>&1
+  fi
+}
+[ "$CPU_T" -ge "$CPU_TEMP_CRIT" ] 2>/dev/null && add_alert CRIT "CPU 温度 ${CPU_T}°C 越过红线"
+[ "$CPU_T" -ge "$CPU_TEMP_WARN" ] 2>/dev/null && [ "$CPU_T" -lt "$CPU_TEMP_CRIT" ] && add_alert WARN "CPU 温度 ${CPU_T}°C 偏高"
+[ "$BT" -ge "$BATT_TEMP_WARN" ] 2>/dev/null && add_alert WARN "电池温度 ${BT}°C 偏高"
+[ "$MEM_PCT" -ge "$MEM_PCT_WARN" ] 2>/dev/null && add_alert WARN "内存占用 ${MEM_PCT}% 紧张"
+[ "$CAP" -le "$BATT_LOW" ] 2>/dev/null && [ "$DIR" != "in" ] && add_alert WARN "电量低于 ${BATT_LOW}%（${CAP}%）"
+[ "$SKIN_T" -ge 48 ] 2>/dev/null && add_alert WARN "机身温度 ${SKIN_T}°C 偏高"
+# events.log 轮转
+if [ -f "$DATA/events.log" ]; then
+  LINES=$(wc -l < "$DATA/events.log" 2>/dev/null | tr -d ' ')
+  [ "${LINES:-0}" -gt 2000 ] && tail -1000 "$DATA/events.log" > "$DATA/events.log.tmp" && mv -f "$DATA/events.log.tmp" "$DATA/events.log"
+fi
+# 事件流（最近 8 条）
+EV_JSON=$(tail -8 "$DATA/events.log" 2>/dev/null | awk -F'[][]' '{gsub(/"/,"",$0); m=$2; t=$3; gsub(/^ /,"",t); printf "%s{\"lvl\":\"%s\",\"msg\":\"%s\"}", (NR>1?",":""), m, t}')
+
+# ---------- 曲线历史 ----------
+H_CT=""; H_CU=""; H_BT=""; H_MEM=""
+[ -f "$DATA/state.json" ] && H_CT=$(sed -n 's/.*"hist":{.*"ct":\[\([^]]*\)\].*/\1/p' "$DATA/state.json" 2>/dev/null)
+[ -f "$DATA/state.json" ] && H_CU=$(sed -n 's/.*"cu":\[\([^]]*\)\].*/\1/p' "$DATA/state.json" 2>/dev/null)
+[ -f "$DATA/state.json" ] && H_BT=$(sed -n 's/.*"bt":\[\([^]]*\)\].*/\1/p' "$DATA/state.json" 2>/dev/null)
+[ -f "$DATA/state.json" ] && H_MEM=$(sed -n 's/.*"mm":\[\([^]]*\)\].*/\1/p' "$DATA/state.json" 2>/dev/null)
+push_hist() {   # push_hist 原值 新值
+  e=$(echo "$1" | tr -d ' ')
+  n=$HIST_LEN
+  out=$(echo "$e,$2" | tr ',' '\n' | grep -E '^-?[0-9]+$' | tail -$n | paste -sd, -)
+  [ -z "$out" ] && out="$2"
+  echo "$out"
+}
+H_CT=$(push_hist "$H_CT" "$CPU_T")
+H_CU=$(push_hist "$H_CU" "$CPU_USE")
+H_BT=$(push_hist "$H_BT" "$BT")
+H_MEM=$(push_hist "$H_MEM" "$MEM_PCT")
+[ -z "$H_CT" ] && H_CT="0"; [ -z "$H_CU" ] && H_CU="0"; [ -z "$H_BT" ] && H_BT="0"; [ -z "$H_MEM" ] && H_MEM="0"
+
+# ---------- JSON 组装 ----------
+[ -n "$ALERTS" ] && ALERTS="[$ALERTS]" || ALERTS="[]"
+[ -n "$EV_JSON" ] && EV_JSON="[$EV_JSON]" || EV_JSON="[]"
+[ -n "$TOP_JSON" ] && TOP_JSON="[$TOP_JSON]" || TOP_JSON="[]"
+
+JSON=$(cat <<JEOF
+{"ts":$TS,"stamp":"$STAMP","host":"$HOST","android":"$ANDROID","kernel":"$KERNEL","boot":$BOOT,"cores":$NCORES,"gov":"${GOVERNOR:-walt}","soc":"${SOC:-unknown}"}
+{"freq":[$FREQ_JSON],"freqAvg":$FREQ_AVG,"use":$CPU_USE,"load":"$L1 $L5 $L15","procs":$PROCS}
+{"cpuT":$CPU_T,"cpuTMax":$CMAX,"gpuT":$GPU_T,"ddrT":$DDR_T,"skinT":$SKIN_T,"battT":$BT}
+{"memT":$MT,"memU":$MEM_USED,"memPct":$MEM_PCT,"zramT":$ZT,"zramU":$ZU,"zramPct":$SWAP_PCT}
+{"batCap":$CAP,"batStat":"$BSTAT","batTemp":$BT,"batVolt":$((V_V)),"batCur":$A_MA,"batW":$WATT_X10,"batHealth":"$BHEAL","batCyc":$BCYC,"dir":"$DIR"}
+{"rx":$RX_RATE,"tx":$TX_RATE,"rxTot":$RX_BYTE,"txTot":$TX_BYTE,"iface":"${IF_MAIN:-none}"}
+{"diskU":$DU,"diskT":$DTOT,"diskPct":$DPCT}
+{"top":$TOP_JSON,"alerts":$ALERTS,"events":$EV_JSON}
+{"hist":{"ct":[$H_CT],"cu":[$H_CU],"bt":[$H_BT],"mm":[$H_MEM]}}
+JEOF
+)
+# 合并成单对象
+FINAL=$(echo "$JSON" | awk 'BEGIN{RS="\n"} {gsub(/^\{/,""); gsub(/\}$/,""); if(NR>1) printf ","; printf "%s",$0} END{printf ""}')
+FINAL="{$FINAL}"
+
+OUT="$DATA/state.json"
+printf '%s' "$FINAL" > "$OUT.new" && mv -f "$OUT.new" "$OUT"
+chmod 644 "$OUT" 2>/dev/null
+# 面板可读副本
+if [ -d "$MODDIR/webroot" ]; then
+  printf '%s' "$FINAL" > "$MODDIR/webroot/state.json.new" 2>/dev/null && mv -f "$MODDIR/webroot/state.json.new" "$MODDIR/webroot/state.json" 2>/dev/null
+  chmod 644 "$MODDIR/webroot/state.json" 2>/dev/null
+fi
+
+# ---------- 长趋势 CSV ----------
+if [ "$CSV" = "1" ]; then
+  CSVF="$DATA/history.csv"
+  [ -f "$CSVF" ] || echo "ts,cpu_t,cpu_use,mem_pct,batt,batt_t,watt,rx,tx" > "$CSVF"
+  echo "$TS,$CPU_T,$CPU_USE,$MEM_PCT,$CAP,$BT,$WATT_X10,$RX_RATE,$TX_RATE" >> "$CSVF"
+  L=$(wc -l < "$CSVF" 2>/dev/null | tr -d ' ')
+  [ "${L:-0}" -gt "$CSV_MAX" ] && tail -$((CSV_MAX/2)) "$CSVF" > "$CSVF.t" && mv -f "$CSVF.t" "$CSVF"
+fi
+
+[ "$SHOW" = "1" ] && printf '%s\n' "$FINAL"
+exit 0

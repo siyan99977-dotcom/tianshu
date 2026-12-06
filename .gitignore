@@ -1,0 +1,13 @@
+# 编译产物
+bin/tianshu-db
+bin/tianshu-ctrl
+bin/tianshu-key
+
+# 运行时数据
+webroot/state.json
+webroot/mods.json
+data/
+
+# 打包产物
+*.zip
+*.tmp

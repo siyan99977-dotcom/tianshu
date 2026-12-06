@@ -1,0 +1,18 @@
+#!/sbin/sh
+umask 022
+OUTFD=$2
+ZIPFILE=$3
+mount /data 2>/dev/null
+[ -f /data/adb/magisk/util_functions.sh ] && . /data/adb/magisk/util_functions.sh || . /data/adb/modules_update/../magisk/util_functions.sh 2>/dev/null
+if type install_module >/dev/null 2>&1; then
+  install_module
+  exit 0
+fi
+# KernelSU / APatch 兜底：手动解包安装
+SKIPDIR=$NVBASE/modules/tianshu
+rm -rf "$SKIPDIR"; mkdir -p "$SKIPDIR"
+unzip -o "$ZIPFILE" -d "$SKIPDIR" >/dev/null 2>&1
+rm -rf "$SKIPDIR/META-INF"
+touch "$SKIPDIR/update"
+echo "天枢 installed to $SKIPDIR (reboot required)"
+exit 0

@@ -1,0 +1,195 @@
+#!/system/bin/sh
+# ============================================================
+#  tianshu —— 天枢 命令行面板与控制器
+#  用法: tianshu [status|watch|json|top|events|config|set k=v|once]
+# ============================================================
+MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
+[ -z "$MODDIR" ] && MODDIR=${0%/*}
+case "$MODDIR" in */bin) MODDIR=${MODDIR%/bin} ;; esac
+DATA=${TIANSHU_DATA:-/data/adb/tianshu}
+CFG="$DATA/config.conf"
+ST="$DATA/state.json"
+
+C=$(printf '\033[38;5;51m')   # 青
+M=$(printf '\033[38;5;201m')  # 洋红
+G=$(printf '\033[38;5;46m')   # 绿
+Y=$(printf '\033[38;5;226m')  # 黄
+R=$(printf '\033[38;5;196m')  # 红
+D=$(printf '\033[38;5;244m')  # 灰
+W=$(printf '\033[38;5;231m')  # 白
+N=$(printf '\033[0m')
+
+jget() {  # jget <key> —— 从 state.json 取标量（去引号与空白）
+  [ -f "$ST" ] || return
+  tr ',{}' '\n\n\n' < "$ST" | awk -v k="$1" '
+    { line=$0; sub(/^[ \t]+/,"",line) }
+    index(line,"\""k"\":")==1 {
+      v=substr(line, length(k)+4)
+      sub(/^[ \t]+/,"",v); sub(/[ \t]+$/,"",v)
+      gsub(/^"|"$/,"",v)
+      print v; exit
+    }'
+}
+
+bar() { # bar <pct> <width> <color>
+  p=${1:-0}; w=${2:-12}; c=${3:-$G}
+  [ "$p" -gt 100 ] 2>/dev/null && p=100
+  [ "$p" -lt 0 ] 2>/dev/null && p=0
+  f=$(( p*w/100 )); e=$(( w-f ))
+  printf '%s' "$c"
+  i=0; while [ $i -lt $f ]; do printf '█'; i=$((i+1)); done
+  printf '%s' "$D"
+  i=0; while [ $i -lt $e ]; do printf '░'; i=$((i+1)); done
+  printf '%s' "$N"
+}
+
+clamp01() { # 温度 -> 0..100
+  t=${1:-0}
+  [ "$t" -lt 0 ] 2>/dev/null && { echo 0; return; }
+  [ "$t" -gt 90 ] 2>/dev/null && { echo 100; return; }
+  echo $(( t*100/90 ))
+}
+
+human() { # bytes/s
+  b=${1:-0}
+  awk -v b="$b" 'BEGIN{
+    if (b>=1048576) printf "%.1f MB/s", b/1048576;
+    else if (b>=1024) printf "%.1f KB/s", b/1024;
+    else printf "%d B/s", b }'
+}
+hbytes() { # 字节（awk 内部用双精度，避开 shell 32 位）
+  awk -v b="${1:-0}" 'BEGIN{
+    if (b>=1073741824) printf "%.2fG", b/1073741824;
+    else if (b>=1048576) printf "%.1fM", b/1048576;
+    else if (b>=1024) printf "%.0fK", b/1024;
+    else printf "%dB", b }'
+}
+hsize() { # KB
+  awk -v v="${1:-0}" 'BEGIN{
+    if (v>=1048576) printf "%.1fG", v/1048576;
+    else if (v>=1024) printf "%.0fM", v/1024;
+    else printf "%.0fK", v }'
+}
+
+panel() {
+  [ -f "$ST" ] || { printf '%s 等待首轮采样…（约 10 秒）%s\n' "$Y" "$N"; return 1; }
+  HOST=$(jget host); ANDR=$(jget android); BOOT=$(jget boot); GOV=$(jget gov)
+  CT=$(jget cpuT); USE=$(jget use); GT=$(jget gpuT); SK=$(jget skinT); DD=$(jget ddrT)
+  MP=$(jget memPct); MT=$(jget memT); MU=$(jget memU); ZP=$(jget zramPct)
+  CAP=$(jget batCap); BST=$(jget batStat); BT=$(jget batTemp)
+  BV=$(jget batVolt); BW=$(jget batW); BC=$(jget batCur); BYC=$(jget batCyc)
+  RX=$(jget rx); TX=$(jget tx); IF=$(jget iface); TOT=$(jget rxTot)
+  DU_=$(jget diskU); DT_=$(jget diskT); DP=$(jget diskPct)
+  TS=$(jget ts)
+  H=$((BOOT/3600)); MNT=$(( (BOOT%3600)/60 ))
+
+  printf '%s╭─ %s天枢%s %sTIANSHU ───────────────%s\n' "$C" "$M" "$C" "$D" "$N"
+  printf '%s│%s %s%s%s  A%s  %sh%sm  %s%s%s\n' "$C" "$N" "$W" "$HOST" "$N" "$ANDR" "$H" "$MNT" "$D" "$GOV" "$N"
+  printf '%s├──────────────────────────────────────%s\n' "$C" "$N"
+
+  # CPU
+  if [ "$CT" -ge 78 ] 2>/dev/null; then CTc=$R
+  elif [ "$CT" -ge 65 ] 2>/dev/null; then CTc=$Y
+  else CTc=$G; fi
+  printf '%s│%s CPU %s %s%3s°C%s %3s%%\n' "$C" "$N" "$(bar "$USE" 12 "$CTc")" "$CTc" "$CT" "$N" "$USE"
+
+  # GPU（条按温度映射）
+  printf '%s│%s GPU %s %s%3s°C%s 机身 %s°C  DDR %s°C\n' "$C" "$N" \
+    "$(bar "$(clamp01 "$GT")" 12 "$G")" "$G" "$GT" "$N" "$SK" "$DD"
+
+  # MEM
+  if [ "$MP" -ge 90 ] 2>/dev/null; then MC=$R
+  elif [ "$MP" -ge 75 ] 2>/dev/null; then MC=$Y
+  else MC=$M; fi
+  ZS=""
+  [ "$ZP" -gt 0 ] 2>/dev/null && ZS=" · ZRAM ${ZP}%"
+  printf '%s│%s MEM %s %s%3s%%%s %s/%s%s\n' "$C" "$N" \
+    "$(bar "$MP" 12 "$MC")" "$MC" "$MP" "$N" "$(hsize "$MU")" "$(hsize "$MT")" "$ZS"
+
+  # BAT
+  if [ "$CAP" -le 15 ] 2>/dev/null; then Bc=$R
+  elif [ "$CAP" -le 30 ] 2>/dev/null; then Bc=$Y
+  else Bc=$G; fi
+  printf '%s│%s BAT %s %s%3s%%%s %s%s%s\n' "$C" "$N" \
+    "$(bar "$CAP" 12 "$Bc")" "$Bc" "$CAP" "$N" "$D" "$BST" "$N"
+  BATLINE=$(awk -v v="$BV" -v w="$BW" -v a="$BC" 'BEGIN{
+    printf "%.2fV  %.1fW  %dmA", v/1000, w/10, a }')
+  printf '%s│%s     %s%s%s %s· %scyc · %s°C%s\n' "$C" "$N" \
+    "$D" "$BATLINE" "$N" "$D" "$BYC" "$BT" "$N"
+
+  printf '%s├──────────────────────────────────────%s\n' "$C" "$N"
+
+  # NET / DSK
+  printf '%s│%s NET %s↓%s %s↑%s%s\n' "$C" "$N" "$G" "$(human "$RX")" "$M" "$(human "$TX")" "$N"
+  printf '%s│%s     %s%s%s %s· 累计 %s%s%s\n' "$C" "$N" "$D" "$IF" "$N" "$D" "$(hbytes "$TOT")" "$N" "$N"
+  if [ "$DP" -ge 90 ] 2>/dev/null; then DC=$R; else DC=$C; fi
+  printf '%s│%s DSK %s %s%3s%%%s %s/%s\n' "$C" "$N" \
+    "$(bar "$DP" 12 "$DC")" "$DC" "$DP" "$N" "$(hsize "$DU_")" "$(hsize "$DT_")"
+
+  # 进程
+  printf '%s├─ 占用前列 ───────────────────────────%s\n' "$C" "$N"
+  tr ',{}' '\n\n\n' < "$ST" | awk '
+    /"name":/ { nm=$0; sub(/.*"name":"/,"",nm); sub(/".*/,"",nm) }
+    /"cpu":/  { c=$0; sub(/.*"cpu":/,"",c); sub(/[},].*/,"",c);
+                if (nm!="") { printf "%s|%s\n", c, nm; nm="" } }' \
+  | sort -rn | head -4 | while IFS='|' read -r pc nm; do
+    [ -z "$nm" ] && continue
+    pc=${pc:-0}
+    n2=$(printf '%s' "$nm" | cut -c1-22)
+    hi=$D; [ "${pc%%.*}" -ge 25 ] 2>/dev/null && hi=$Y
+    printf '%s│%s %-22s %s%.1f%%%s\n' "$C" "$N" "$n2" "$hi" "$pc" "$N"
+  done
+
+  # 事件 / 告警
+  tail -3 "$DATA/events.log" 2>/dev/null | grep . | while IFS= read -r ln; do
+    m=$(printf '%s' "$ln" | sed 's/^[0-9-]* [0-9:]* //; s/\[CRIT\]/\x1b[38;5;196mCRIT\x1b[0m/; s/\[WARN\]/\x1b[38;5;226mWARN\x1b[0m/')
+    printf '%s│%s %s%s%s\n' "$C" "$N" "" "$m" "$N"
+  done
+  [ -s "$DATA/events.log" ] || printf '%s│%s ✓ %sALL SYSTEMS NOMINAL%s\n' "$C" "$G" "$G" "$N"
+
+  NOW=$(date '+%H:%M:%S' 2>/dev/null)
+  printf '%s╰─ %s%s%s ────────────────────────────%s\n' "$C" "$D" "$NOW" "$C" "$N"
+}
+
+case "$1" in
+  ""|status) panel ;;
+  watch)
+    while true; do
+      clear 2>/dev/null || printf '\033[H\033[J'
+      panel
+      sleep "${2:-3}"
+    done
+    ;;
+  json)
+    [ -f "$ST" ] && (command -v python3 >/dev/null 2>&1 && python3 -m json.tool "$ST" 2>/dev/null || cat "$ST") || echo '{}'
+    ;;
+  once)
+    /system/bin/sh "$MODDIR/bin/tianshu-core"
+    ;;
+  top)
+    tr ',{}' '\n\n\n' < "$ST" 2>/dev/null | awk '
+      /"name":/ { nm=$0; sub(/.*"name":"/,"",nm); sub(/".*/,"",nm) }
+      /"cpu":/  { c=$0; sub(/.*"cpu":/,"",c); sub(/[},].*/,"",c);
+                  if (nm!="") { printf "%6s%%  %s\n", c, nm; nm="" } }' | sort -rn
+    ;;
+  events)
+    tail -n "${2:-20}" "$DATA/events.log" 2>/dev/null || echo "无告警记录"
+    ;;
+  config)
+    cat "$CFG" 2>/dev/null
+    ;;
+  set)
+    k="${2%%=*}"; v="${2#*=}"
+    [ -z "$k" ] && { echo "用法: tianshu set KEY=VALUE"; exit 1; }
+    [ -f "$CFG" ] || cp "$MODDIR/bin/default.conf" "$CFG"
+    if grep -q "^$k=" "$CFG"; then
+      sed -i "s|^$k=.*|$k=$v|" "$CFG"
+    else
+      echo "$k=$v" >> "$CFG"
+    fi
+    echo "已设置 $k=$v（下一轮采样生效）"
+    ;;
+  *)
+    echo "用法: tianshu [status|watch|json|top|events|config|set KEY=VALUE|once]"
+    ;;
+esac

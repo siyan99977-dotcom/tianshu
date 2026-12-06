@@ -1,0 +1,134 @@
+#!/system/bin/sh
+# ============================================================
+#  tianshu-keys —— 物理按键映射配置管理
+#  用法: tianshu-keys <list|add|del|clear|reload|test|status>
+# ============================================================
+MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
+[ -z "$MODDIR" ] && MODDIR=${0%/*}
+case "$MODDIR" in */bin) MODDIR=${MODDIR%/bin} ;; esac
+DATA=${TIANSHU_DATA:-/data/adb/tianshu}
+CONF="$DATA/keys.conf"
+PIDF="$DATA/keys.pid"
+BIN="$MODDIR/bin/tianshu-key"
+
+mkdir -p "$DATA"
+[ -f "$CONF" ] || cat > "$CONF" <<'DEF'
+# 天枢 · 物理按键映射
+# 格式: <手势>:<按键> = <命令>
+#   手势: tap 单击 | double 双击 | triple 三击 | hold 长按 | combo 组合
+#   按键: VOLUMEUP VOLUMEDOWN POWER HOME BACK MENU CAMERA MEDIA F1..F12
+#   组合: combo:VOLUMEUP+VOLUMEDOWN
+# 示例:
+# double:VOLUMEUP = input keyevent 3
+# hold:POWER = input keyevent 26
+# combo:VOLUMEUP+VOLUMEDOWN = screencap -p /sdcard/DCIM/a.png
+DEF
+
+running() {
+  [ -f "$PIDF" ] || return 1
+  P=$(cat "$PIDF" 2>/dev/null)
+  [ -n "$P" ] && [ -d "/proc/$P" ] && return 0
+  return 1
+}
+
+case "$1" in
+  list)
+    N=0; OUT=""; CHECK=""
+    while IFS= read -r line; do
+      case "$line" in ''|\#*) continue ;; esac
+      case "$line" in *=*) ;; *) continue ;; esac
+      lhs="${line%%=*}"; rhs="${line#*=}"
+      lhs=$(printf '%s' "$lhs" | tr -d ' \t')
+      rhs=$(printf '%s' "$rhs" | sed 's/^[ \t]*//; s/[ \t]*$//')
+      act="${lhs%%:*}"; keys="${lhs#*:}"
+      [ -z "$keys" ] && continue
+      esc=$(printf '%s' "$rhs" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\r\n')
+      [ -n "$OUT" ] && OUT="$OUT,"
+      OUT="$OUT{\"idx\":$N,\"act\":\"$act\",\"keys\":\"$keys\",\"cmd\":\"$esc\"}"
+      N=$((N+1))
+    done < "$CONF"
+    if running; then RS=true; else RS=false; fi
+    printf '{"count":%d,"running":%s,"items":[%s]}\n' "$N" "$RS" "$OUT"
+    ;;
+
+  add)
+    ACT=$2; KEYS=$3; shift 3; CMD="$*"
+    [ -z "$ACT" ] || [ -z "$KEYS" ] || [ -z "$CMD" ] && { echo '{"ok":false,"msg":"参数不足"}'; exit 1; }
+    case "$ACT" in tap|double|triple|hold|combo) ;; *) echo '{"ok":false,"msg":"手势无效"}'; exit 1 ;; esac
+    case "$KEYS" in *[!A-Za-z0-9_+]*) echo '{"ok":false,"msg":"按键名无效"}'; exit 1 ;; esac
+    # 同手势同按键覆盖
+    NEW="$CONF.new"; : > "$NEW"
+    while IFS= read -r line; do
+      lhs=$(printf '%s' "$line" | sed 's/=.*//' | tr -d ' \t')
+      if [ "$lhs" = "$ACT:$KEYS" ]; then continue; fi
+      printf '%s\n' "$line" >> "$NEW"
+    done < "$CONF"
+    printf '%s:%s = %s\n' "$ACT" "$KEYS" "$CMD" >> "$NEW"
+    mv -f "$NEW" "$CONF"
+    running && kill -HUP "$(cat "$PIDF")" 2>/dev/null
+    echo '{"ok":true}'
+    ;;
+
+  del)
+    IDX=$2
+    case "$IDX" in ''|*[!0-9]*) echo '{"ok":false,"msg":"索引无效"}'; exit 1 ;; esac
+    NEW="$CONF.new"; : > "$NEW"; N=0; HIT=0
+    while IFS= read -r line; do
+      case "$line" in ''|\#*) printf '%s\n' "$line" >> "$NEW"; continue ;; esac
+      case "$line" in *=*) ;; *) printf '%s\n' "$line" >> "$NEW"; continue ;; esac
+      if [ "$N" -eq "$IDX" ]; then N=$((N+1)); HIT=1; continue; fi
+      N=$((N+1))
+      printf '%s\n' "$line" >> "$NEW"
+    done < "$CONF"
+    mv -f "$NEW" "$CONF"
+    running && kill -HUP "$(cat "$PIDF")" 2>/dev/null
+    printf '{"ok":true,"removed":%d}\n' "$HIT"
+    ;;
+
+  clear)
+    [ -f "$CONF" ] && grep '^#' "$CONF" > "$CONF.new" && mv -f "$CONF.new" "$CONF"
+    running && kill -HUP "$(cat "$PIDF")" 2>/dev/null
+    echo '{"ok":true}'
+    ;;
+
+  reload)
+    if running; then
+      kill -HUP "$(cat "$PIDF")" 2>/dev/null
+      echo '{"ok":true,"msg":"已重载"}'
+    else
+      echo '{"ok":false,"msg":"守护未运行"}'
+    fi
+    ;;
+
+  start)
+    if running; then echo '{"ok":true,"msg":"已在运行"}'; exit 0; fi
+    [ -x "$BIN" ] || { echo '{"ok":false,"msg":"二进制缺失"}'; exit 1; }
+    "$BIN" >/dev/null 2>&1 &
+    sleep 0.6
+    if running; then echo '{"ok":true}'; else echo '{"ok":false,"msg":"启动失败"}'; fi
+    ;;
+
+  stop)
+    if running; then kill "$(cat "$PIDF")" 2>/dev/null; rm -f "$PIDF"; echo '{"ok":true}'; else echo '{"ok":true,"msg":"未运行"}'; fi
+    ;;
+
+  test)
+    # 直接执行命令，验证动作是否可用（不经过手势）
+    shift 1; CMD="$*"
+    [ -z "$CMD" ] && { echo '{"ok":false}'; exit 1; }
+    /system/bin/sh -c "$CMD" >/dev/null 2>&1 &
+    echo '{"ok":true}'
+    ;;
+
+  status)
+    if running; then
+      printf '{"running":true,"pid":%s,"devices":"%s"}\n' "$(cat "$PIDF")" "$(tail -1 "$DATA/keys.log" 2>/dev/null | tr -d '"')"
+    else
+      echo '{"running":false}'
+    fi
+    ;;
+
+  *)
+    echo "用法: tianshu-keys <list|add|del|clear|reload|start|stop|test|status>"
+    ;;
+esac

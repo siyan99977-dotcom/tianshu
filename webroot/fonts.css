@@ -1,0 +1,5 @@
+/* 霞鹜文楷 Screen (LXGW WenKai Screen) — SIL Open Font License 1.1
+   Copyright (c) 2021-2024 LXGW  https://github.com/lxgw/LxgwWenKai
+   仅含本界面用到的字符子集 */
+@font-face{font-family:'KaiTi';font-style:normal;font-weight:400;font-display:swap;
+  src:url('kaiti.woff2') format('woff2')}
